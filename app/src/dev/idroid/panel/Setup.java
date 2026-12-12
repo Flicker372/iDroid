@@ -145,18 +145,24 @@ final class Setup {
         return Os.uname().release;
     }
 
+    private static final int MIN_MAJOR_NO_PAUTH = 4, MIN_MINOR_NO_PAUTH = 19;
+    private static final int MIN_MAJOR_PAUTH = 5, MIN_MINOR_PAUTH = 13;
+
     /**
-     * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
-     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.10 otherwise: what else
-     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Unknown counts as 5.13:
-     * that is the version the fallback below needs. Not tried below 6.1.
+     * The Linux release ikernel needs: 5.13 where the processor has pointer authentication
+     * (PR_PAC_SET_ENABLED_KEYS turns its keys off), 4.19 otherwise (what else ikernel uses
+     * either exists in 4.19 or has a fallback, such as pidfd_getfd -> /proc/pid/fd). Unknown
+     * counts as 5.13: that is the version the fallback below needs.
      */
-    static int kernelMinor(Boolean pauth) {
-        return Boolean.FALSE.equals(pauth) ? 10 : 13;
+    static String kernelRequired(Boolean pauth) {
+        return Boolean.FALSE.equals(pauth)
+                ? MIN_MAJOR_NO_PAUTH + "." + MIN_MINOR_NO_PAUTH
+                : MIN_MAJOR_PAUTH + "." + MIN_MINOR_PAUTH;
     }
 
     static boolean kernelOk(Boolean pauth) {
-        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelMinor(false));
+        if (Boolean.FALSE.equals(pauth))
+            return kernelVersionOk(MIN_MAJOR_NO_PAUTH, MIN_MINOR_NO_PAUTH);
         // 5.13+, or a kernel with the prctl backported (Android 5.10 GKI). No key is
         // selected, so this process's key state does not change.
         try {
@@ -166,15 +172,15 @@ final class Setup {
             // Where the features could not be read, a failed probe is not proof of a PAuth
             // CPU: a non-PAuth 5.13 kernel passes this probe with EINVAL too. Keep the
             // version fallback there; a known-PAuth CPU with no prctl is a real failure.
-            return pauth == null && kernelVersionOk(kernelMinor(true));
+            return pauth == null && kernelVersionOk(MIN_MAJOR_PAUTH, MIN_MINOR_PAUTH);
         }
     }
 
-    private static boolean kernelVersionOk(int minor) {
+    private static boolean kernelVersionOk(int minMajor, int minMinor) {
         String[] v = kernelRelease().split("[.-]");
         try {
             int major = Integer.parseInt(v[0]), vminor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && vminor >= minor);
+            return major > minMajor || (major == minMajor && vminor >= minMinor);
         } catch (RuntimeException e) {
             return true;
         }

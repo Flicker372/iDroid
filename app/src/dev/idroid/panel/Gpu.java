@@ -51,8 +51,29 @@ final class Gpu {
      */
     static final String TURNIP = "libvulkan_freedreno.so";
     private static final String SHIM = "libidroid_vulkan.so";
-    /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
+    /** Beside the root: the driver the last host that took a device had, "system", "turnip", or "turnip-noconform". */
     private static final String DRIVER = "gpu-driver";
+
+    private enum Driver {
+        SYSTEM("system", "the device's driver", false, false),
+        TURNIP("turnip", "Turnip", true, false),
+        TURNIP_NOCONFORM("turnip-noconform", "Turnip (noconform)", true, true);
+
+        final String id, label;
+        final boolean turnip, noconform;
+
+        Driver(String id, String label, boolean turnip, boolean noconform) {
+            this.id = id;
+            this.label = label;
+            this.turnip = turnip;
+            this.noconform = noconform;
+        }
+
+        static Driver byId(String id) {
+            for (Driver d : values()) if (d.id.equals(id)) return d;
+            return null;
+        }
+    }
 
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
@@ -110,7 +131,7 @@ final class Gpu {
             boolean watch = Device.current(c) == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : drivers(c, home)) {
+            for (Driver d : drivers(c, home)) {
                 boolean small = pass == 1;
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
@@ -119,7 +140,7 @@ final class Gpu {
                 // the driver's, so that they can change them.
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
-                cmd.addAll(driver(c, turnip));
+                cmd.addAll(driver(c, d));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
@@ -140,15 +161,15 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
+                    Log.i(TAG, "the GPU's host is up (" + d.label
                             + (small ? ", for the apps alone" : "") + ")");
-                    remember(c, home, turnip);
+                    remember(c, home, d);
                     List<String> o = options(c, home);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
                 boolean ended = end(p);
-                Log.w(TAG, "the GPU's host did not start with " + (turnip ? "Turnip" : "the device's driver"));
+                Log.w(TAG, "the GPU's host did not start with " + d.label);
                 // One that has not ended may still hold the socket: no other is tried.
                 if (!ended) { stuck = true; break; }
             }
@@ -179,17 +200,17 @@ final class Gpu {
             boolean watch = Device.current(c) == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : drivers(c, null)) {
+            for (Driver d : drivers(c, null)) {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
-                cmd.addAll(driver(c, turnip));
+                cmd.addAll(driver(c, d));
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
                 Process p = launch(cmd, dir, log, pass == 1);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
-                    remember(c, home, turnip);
+                    remember(c, home, d);
                     return pass == 1 ? Probe.APPS : Probe.YES;
                 }
                 if (!ended) { stuck = true; break; }
@@ -202,19 +223,23 @@ final class Gpu {
     }
 
     /**
-     * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first where the last host that took a device had it, with
-     * this package and this system (`home`'s record, stamped: an update of either can change
-     * which driver takes the device, the device's own first again then; none given: the device's
-     * own first).
+     * The drivers to try, in order: the device's own, then Turnip with the selected mode, then
+     * Turnip with noconform appended to TU_DEBUG where needed (e.g. Adreno 650). Turnip only
+     * where the package carries it; whichever took the device last with this package and this
+     * system (`home`'s record, stamped) is tried first.
      */
-    private static List<Boolean> drivers(Context c, File home) {
+    private static List<Driver> drivers(Context c, File home) {
         boolean carried = carriesTurnip(c);
-        boolean last = carried && home != null
-                && Kernel.lines(new File(home, DRIVER)).equals(java.util.Arrays.asList("turnip", stamp(c)));
-        List<Boolean> order = new ArrayList<>();
-        order.add(last);
-        if (carried) order.add(!last);
+        Driver last = null;
+        if (home != null) {
+            List<String> lines = Kernel.lines(new File(home, DRIVER));
+            if (lines.size() == 2 && lines.get(1).equals(stamp(c))) last = Driver.byId(lines.get(0));
+        }
+        List<Driver> order = new ArrayList<>();
+        if (last != null && (!last.turnip || carried)) order.add(last);
+        for (Driver d : Driver.values()) {
+            if (d != last && (!d.turnip || carried)) order.add(d);
+        }
         return order;
     }
 
@@ -225,23 +250,29 @@ final class Gpu {
 
     /**
      * The host's options for a driver: none for the device's own; for Turnip, --driver and the
-     * selected mode. By default its buffers are uncompressed (TU_DEBUG=noubwc). With UBWC,
-     * both drivers must set TP_UBWC_FLAG_HINT alike. Where they differ, SurfaceFlinger can show
-     * diamond-shaped black dots (docs/gpu/adreno-740-turnip.md). gpu-host.args comes after these
-     * options and can override them for debugging.
+     * selected mode (with noconform added to TU_DEBUG on the fallback pass). By default its
+     * buffers are uncompressed (TU_DEBUG=noubwc). With UBWC, both drivers must set
+     * TP_UBWC_FLAG_HINT alike. Where they differ, SurfaceFlinger can show diamond-shaped black
+     * dots (docs/gpu/adreno-740-turnip.md). gpu-host.args comes after these options and can
+     * override them for debugging.
      */
-    private static List<String> driver(Context c, boolean turnip) {
+    private static List<String> driver(Context c, Driver d) {
         List<String> o = new ArrayList<>();
-        if (!turnip) return o;
-        for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
+        if (!d.turnip) return o;
+        for (String env : TurnipMode.current(c).env) {
+            if (d.noconform && env.startsWith("TU_DEBUG=")) {
+                env = env.equals("TU_DEBUG=") ? "TU_DEBUG=noconform" : env + ",noconform";
+            }
+            Collections.addAll(o, "--env", env);
+        }
         Collections.addAll(o, "--driver", c.getApplicationInfo().nativeLibraryDir);
         return o;
     }
 
     /** Records the driver that took the device, with this package's and this system's stamp. */
-    private static void remember(Context c, File home, boolean turnip) {
+    private static void remember(Context c, File home, Driver d) {
         if (home == null) return;
-        String record = (turnip ? "turnip" : "system") + "\n" + stamp(c) + "\n";
+        String record = d.id + "\n" + stamp(c) + "\n";
         try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {
